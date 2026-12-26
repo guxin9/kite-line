@@ -2765,6 +2765,16 @@
     .stats-grid { gap: 8px; }
     .stat-value { font-size: 24px; }
   }
+  #syncLight { border:0; background:none; cursor:pointer; color:inherit; font:inherit; font-size:12px; padding:4px; white-space:nowrap }
+  #syncLight::before { content:""; display:inline-block; width:9px; height:9px; border-radius:50%; background:var(--lamp); vertical-align:middle }
+  #syncLight span { margin-left:5px }
+  @media(max-width:1250px) {
+    #syncLight span { display:none }
+    .topbar-actions:has(#syncLight:not([hidden])) { gap:4px }
+  }
+  @media(max-width:700px) {
+    #syncLight:not([hidden]) { position:absolute; top:2px; right:3px; padding:2px; z-index:2; line-height:10px }
+  }
 </style>
 </head>
 <body>
@@ -2858,6 +2868,7 @@
         </svg>
       </button>
 
+      <button id="syncLight" type="button" hidden aria-live="polite"><span></span></button>
       <button id="btnOpenSettings" class="btn btn-icon" type="button" title="设置（分类 / AI 接口 / 备份）" aria-label="设置">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="12" cy="12" r="3"></circle>
@@ -3352,7 +3363,7 @@
           <div class="sync-switch-row">
             <div>
               <label for="gistAutoSyncCheck">自动同步</label>
-              <div class="form-hint" style="margin-top:1px;">开启后，启动时检查云端更新，本地改动防抖自动上传（默认关闭）。</div>
+              <div class="form-hint" style="margin-top:1px;">开启后，启动、切回页面及前台每 30 秒检查更新，本地改动 2.5 秒后自动上传（默认关闭）。</div>
             </div>
             <input id="gistAutoSyncCheck" type="checkbox" />
           </div>
@@ -4308,13 +4319,16 @@
       };
     }
     const savedUpd = Number(lsGet(STORAGE_KEYS.DATA_UPDATED, 0));
-    state.dataUpdatedAt = Number.isFinite(savedUpd) && savedUpd > 0 ? savedUpd : Date.now();
+    state.dataUpdatedAt = Number.isFinite(savedUpd) && savedUpd > 0 ? savedUpd : 0;
   }
   function saveFocusSessions() { lsSet(STORAGE_KEYS.FOCUS, state.focusSessions); markDataChanged(); }
   function saveTimerState() { lsSet(STORAGE_KEYS.TIMER, state.timer); }
 
   function markDataChanged() {
-    state.dataUpdatedAt = Date.now();
+    if (state.gistConfig.gistId && pendingBase() === null) {
+      lsSet(pendingKey(), state.dataUpdatedAt);
+    }
+    state.dataUpdatedAt = Math.max(Date.now(), state.dataUpdatedAt + 1);
     lsSet(STORAGE_KEYS.DATA_UPDATED, state.dataUpdatedAt);
     scheduleAutoGistPush();
   }
@@ -6805,12 +6819,49 @@
     renderAll();
   }
 
+  const light = document.getElementById("syncLight");
+  const pendingKey = () => "kite_pending_" + state.gistConfig.gistId;
+  const pendingBase = () => lsGet(pendingKey(), null);
+  const enabled = () => state.gistConfig.autoSync && state.gistConfig.token && state.gistConfig.gistId;
+  const editing = () => document.querySelector("#taskModalBackdrop.open, #confirmModalBackdrop.open, #settingsModalBackdrop.open #tab-categories.active");
+  function indicate(label, detail = "") {
+    light.hidden = !state.gistConfig.token || !state.gistConfig.gistId;
+    light.querySelector("span").textContent = label;
+    light.style.setProperty("--lamp", ({
+      "已同步":"#539c78", "同步中":"#6c9dc9", "同步失败":"#d26054",
+      "有冲突":"#d26054", "手动同步":"#999"
+    })[label] || "#d29944");
+    light.title = label + " · " + (detail || new Date().toLocaleTimeString()) + " · 查看云端同步";
+    light.setAttribute("aria-label", light.title);
+  }
+  function checkCloud() {
+    if (!enabled() || document.hidden || state.syncBusy || state.syncPushTimer || editing()) return;
+    pullFromGist(true);
+  }
   function scheduleAutoGistPush() {
-    if (!state.gistConfig.autoSync || !state.gistConfig.token || !state.gistConfig.gistId) return;
-    if (state.syncPushTimer) clearTimeout(state.syncPushTimer);
+    clearTimeout(state.syncPushTimer);
+    state.syncPushTimer = null;
+    if (!enabled()) return;
+    indicate("待上传");
     state.syncPushTimer = setTimeout(() => {
-      pushToGist(true);
+      state.syncPushTimer = null;
+      if (state.syncBusy) return scheduleAutoGistPush();
+      if (enabled() && pendingBase() !== null) pullFromGist(true);
     }, 2500);
+  }
+  function configureChecks() {
+    clearTimeout(state.syncPushTimer);
+    state.syncPushTimer = null;
+    indicate(enabled() ? "待检查" : "手动同步");
+    if (enabled()) setTimeout(checkCloud, 800);
+  }
+  function startChecks() {
+    light.addEventListener("click", () => openSettingsModal("sync"));
+    document.addEventListener("visibilitychange", checkCloud);
+    window.addEventListener("focus", checkCloud);
+    window.addEventListener("online", checkCloud);
+    setInterval(checkCloud, 30000);
+    configureChecks();
   }
 
   async function testGistConnection() {
@@ -6835,16 +6886,21 @@
 
   async function pushToGist(silent) {
     if (state.syncBusy) return;
-    const token = ((document.getElementById("gistTokenInput") && document.getElementById("gistTokenInput").value) || state.gistConfig.token || "").trim();
-    const gistId = ((document.getElementById("gistIdInput") && document.getElementById("gistIdInput").value) || state.gistConfig.gistId || "").trim();
+    const token = silent ? state.gistConfig.token : ((document.getElementById("gistTokenInput") && document.getElementById("gistTokenInput").value) || state.gistConfig.token || "").trim();
+    const gistId = silent ? state.gistConfig.gistId : ((document.getElementById("gistIdInput") && document.getElementById("gistIdInput").value) || state.gistConfig.gistId || "").trim();
     if (!token) {
       if (!silent) setGistStatus("请先填入 Personal Access Token。", "err");
       return;
     }
+    const version = state.dataUpdatedAt;
+    const original = { ...state.gistConfig };
+    const stale = () => original.token !== state.gistConfig.token || original.gistId !== state.gistConfig.gistId || (silent && !enabled());
     state.syncBusy = true;
+    indicate("同步中");
     if (!silent) setGistStatus("正在上传至私有 GitHub Gist…", "");
     try {
-      const content = JSON.stringify(buildSyncPayload(), null, 2);
+      const payload = buildSyncPayload();
+      const content = JSON.stringify(payload, null, 2);
       const body = {
         description: "风筝 yu 线 · 日常规划 私有备份",
         public: false,
@@ -6853,7 +6909,7 @@
       const url = gistId ? `https://api.github.com/gists/${encodeURIComponent(gistId)}` : "https://api.github.com/gists";
       const method = gistId ? "PATCH" : "POST";
       const res = await fetch(url, {
-        method,
+        method, signal: AbortSignal.timeout(20000),
         headers: {
           "Authorization": `Bearer ${token}`,
           "Accept": "application/vnd.github+json",
@@ -6863,16 +6919,27 @@
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      if (stale()) return;
       state.gistConfig.token = token;
       state.gistConfig.gistId = data.id || gistId;
       state.gistConfig.lastSyncedAt = new Date().toISOString();
       saveGistConfig();
+      if (version === state.dataUpdatedAt) {
+        state.dataUpdatedAt = payload.updatedAt;
+        lsSet(STORAGE_KEYS.DATA_UPDATED, state.dataUpdatedAt);
+        lsSet(pendingKey(), null);
+        indicate("已同步");
+      } else {
+        lsSet(pendingKey(), payload.updatedAt);
+        scheduleAutoGistPush();
+      }
       const gidInput = document.getElementById("gistIdInput");
       if (gidInput) gidInput.value = state.gistConfig.gistId;
       setGistStatus(`上传成功（${new Date().toLocaleTimeString()}）· 私有 Gist：${state.gistConfig.gistId}`, "ok");
       if (!silent) showToast("已上传至私有 GitHub Gist", "success");
     } catch (err) {
       const msg = err && err.message ? err.message : "上传失败";
+      indicate("同步失败", msg);
       setGistStatus("上传失败：" + msg, "err");
       if (!silent) showToast("Gist 上传失败：" + msg, "error");
     } finally {
@@ -6882,16 +6949,21 @@
 
   async function pullFromGist(silent) {
     if (state.syncBusy) return;
-    const token = ((document.getElementById("gistTokenInput") && document.getElementById("gistTokenInput").value) || state.gistConfig.token || "").trim();
-    const gistId = ((document.getElementById("gistIdInput") && document.getElementById("gistIdInput").value) || state.gistConfig.gistId || "").trim();
+    const token = silent ? state.gistConfig.token : ((document.getElementById("gistTokenInput") && document.getElementById("gistTokenInput").value) || state.gistConfig.token || "").trim();
+    const gistId = silent ? state.gistConfig.gistId : ((document.getElementById("gistIdInput") && document.getElementById("gistIdInput").value) || state.gistConfig.gistId || "").trim();
     if (!token || !gistId) {
       if (!silent) setGistStatus("拉取需要同时填写 Token 和 Gist ID。", "err");
       return;
     }
+    const version = state.dataUpdatedAt;
+    const original = { ...state.gistConfig };
+    const stale = () => original.token !== state.gistConfig.token || original.gistId !== state.gistConfig.gistId || (silent && !enabled());
     state.syncBusy = true;
+    indicate("同步中");
     if (!silent) setGistStatus("正在检查云端 Gist 更新…", "");
     try {
       const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
+        cache: "no-store", signal: AbortSignal.timeout(20000),
         headers: { "Authorization": `Bearer ${token}`, "Accept": "application/vnd.github+json" }
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -6899,25 +6971,49 @@
       const fileObj = data && data.files && data.files[GIST_FILENAME];
       if (!fileObj || !fileObj.content) throw new Error(`Gist 中未找到 ${GIST_FILENAME}`);
       const parsed = JSON.parse(fileObj.content);
+      if (stale() || version !== state.dataUpdatedAt) return;
+      if (!Array.isArray(parsed.tasks) || !Array.isArray(parsed.focusSessions) || !Number.isFinite(parsed.updatedAt)) throw new Error("云端数据格式异常，已保留本地数据");
       const remoteUpdated = Number(parsed.updatedAt) || 0;
       const localUpdated = Number(state.dataUpdatedAt) || 0;
 
       const finishPull = () => {
+        if (stale() || version !== state.dataUpdatedAt) return;
         applyRemotePayload(parsed);
         state.gistConfig.token = token;
         state.gistConfig.gistId = gistId;
         state.gistConfig.lastSyncedAt = new Date().toISOString();
         saveGistConfig();
-        setGistStatus(`已从云端拉取并合并（${new Date().toLocaleTimeString()}）。`, "ok");
+        lsSet(pendingKey(), null);
+        indicate("已同步");
+        setGistStatus(`已从云端更新（${new Date().toLocaleTimeString()}）。`, "ok");
         if (!silent) showToast("已从 GitHub Gist 同步最新数据", "success");
       };
 
-      if (silent && remoteUpdated <= localUpdated) {
-        setGistStatus("云端已是最新版本。", "ok");
+      if (silent) {
+        const base = pendingBase();
+        if (base !== null && base === remoteUpdated) {
+          // Transfer the lock directly to the uploader after checking the base.
+          state.syncBusy = false;
+          return await pushToGist(true);
+        }
+        if (remoteUpdated === localUpdated) {
+          lsSet(pendingKey(), null);
+          indicate("已同步");
+          setGistStatus("已同步 · " + new Date().toLocaleTimeString(), "ok");
+        } else if (base !== null || remoteUpdated < localUpdated) {
+          const detail = "本地与云端版本不一致，已暂停覆盖。请先导出备份，再手动拉取或上传。";
+          indicate("有冲突", detail);
+          setGistStatus(detail, "err");
+        } else if (editing()) {
+          indicate("待检查");
+        } else {
+          finishPull();
+        }
         return;
       }
 
       if (remoteUpdated !== localUpdated) {
+        indicate("待确认");
         const newerTip = remoteUpdated > localUpdated
           ? "云端版本更新于本地"
           : "本地版本更新于云端";
@@ -6933,6 +7029,7 @@
       }
     } catch (err) {
       const msg = err && err.message ? err.message : "拉取失败";
+      indicate("同步失败", msg);
       setGistStatus("拉取失败：" + msg, "err");
       if (!silent) showToast("Gist 拉取失败：" + msg, "error");
     } finally {
@@ -7020,12 +7117,14 @@
       state.gistConfig.gistId = document.getElementById("gistIdInput").value.trim();
       state.gistConfig.autoSync = Boolean(document.getElementById("gistAutoSyncCheck").checked);
       saveGistConfig();
+      configureChecks();
       refreshGistFormUI();
       showToast("GitHub Gist 配置已保存至本地浏览器", "success");
     });
     document.getElementById("gistAutoSyncCheck").addEventListener("change", (e) => {
       state.gistConfig.autoSync = Boolean(e.target.checked);
       saveGistConfig();
+      configureChecks();
     });
     document.getElementById("btnGistTest").addEventListener("click", testGistConnection);
     document.getElementById("btnGistPush").addEventListener("click", () => pushToGist(false));
@@ -7106,9 +7205,7 @@
     if (isTimerActive() && state.timer.running) {
       startTimerInterval();
     }
-    if (state.gistConfig.autoSync && state.gistConfig.token && state.gistConfig.gistId) {
-      setTimeout(() => pullFromGist(true), 800);
-    }
+    startChecks();
   } catch (bootErr) {
     console.error("Boot error:", bootErr);
     try {
